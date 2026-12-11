@@ -3,12 +3,14 @@
 `run_integtest_cluster.sh` runs the DAQ integration tests (by default the minimal
 system quick test) on a cluster login node, inside the same Alma 9 image as the
 local-dev devcontainer, at commits you choose: the ones checked out in a local
-workspace, or named branches.
+workspace, or named branches. It also runs repo-specific tests for each checked
+out repo whose changes differ from its origin default branch.
 
 ```
 cluster-testing/
   run_integtest_cluster.sh       run from your machine
   cluster/integtest_remote.sh    runs on the cluster (started for you)
+  testing-requirements/<repo>.sh repo-specific integration-test entry points
   cluster.conf.example           settings template
   cluster.conf                   your settings (git-ignored)
   results/<run-id>/              console log, junit XML, summary (git-ignored)
@@ -39,7 +41,7 @@ $EDITOR cluster.conf    # CLUSTER_USER, CLUSTER_HOST, CLUSTER_STORAGE_DIR
 # Named branches, on the latest nightly; other repos at the release's commits
 ./run_integtest_cluster.sh -r drunc=<user>/my-feature -r druncschema=<user>/my-feature
 
-# Other tests: everything after -- goes to daqsystemtest_integtest_bundle.sh
+# Other DAQ tests: everything after -- goes to daqsystemtest_integtest_bundle.sh
 ./run_integtest_cluster.sh -w <workspace> -- --stop-on-failure -s core
 ./run_integtest_cluster.sh -w <workspace> -- --stop-on-failure --pytest-options "--tb=long" -k minimal_system_quick_test
 
@@ -56,8 +58,29 @@ The cluster builds with 8 parallel jobs by default (`CLUSTER_BUILD_JOBS` in
 compiler OOM-killed (`g++: fatal error: Killed signal terminated program
 cc1plus`).
 
-The exit code is 0 only if every test passed. It comes from the junit XML,
-because `daqsystemtest_integtest_bundle.sh` exits 0 even when tests fail.
+The exit code is 0 only if every test passed. The runner checks JUnit XML
+because `daqsystemtest_integtest_bundle.sh` exits 0 even when tests fail. A
+non-zero exit from any test requirement script also fails the run.
+
+### Repo-specific tests
+
+After checking out the requested commits, the cluster runner compares each
+repo's tree with the merge base of its origin default branch. For each repo with
+differences, it runs `testing-requirements/<repo>.sh`; if no script exists, it
+prints a warning and continues. Warnings are included in `summary.txt`. The DAQ
+system quick test runs after all repo-specific tests, even if those tests fail.
+Options after `--` customize that DAQ test and are not passed to repo requirements.
+
+Requirement scripts run inside the initialized work-area environment and
+receive three arguments: the repo directory, a per-repo results directory, and
+a per-repo pytest temporary directory. They should write JUnit XML ending in
+`_results.xml` into the results directory and return non-zero on setup or test
+execution errors. The current `testing-requirements/drunc.sh` runs drunc's
+regular `pytest` suite with coverage, then its internal integration-test bundle.
+The unit-test JUnit and coverage reports are kept in the per-run results.
+The drunc requirement temporarily installs the checked-out package non-editably
+because the integration bundle looks for tests in `site-packages`, then restores
+the workspace's editable installation, including after a test failure.
 
 ## What happens on the cluster
 
@@ -71,7 +94,7 @@ Everything lives under `CLUSTER_STORAGE_DIR`:
 | `tmp/` | `TMPDIR` inside the container, so compiler temp files do not fill the node's small shared `/tmp` |
 | `workspaces/<release>_<profile>/` | dbt work areas, created on first use and reused |
 | `integtest/pytest/` | pytest output (`--tmpdir`) |
-| `integtest/runs/<run-id>/` | per-run logs, copied back to `results/` |
+| `integtest/runs/<run-id>/` | per-run logs, JUnit XML, warnings and summary, copied back to `results/` |
 
 The first run pulls the image and builds the work area, which takes a while.
 After that, a run checks out the requested commits, resets every other repo to

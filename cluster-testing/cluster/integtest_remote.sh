@@ -26,8 +26,9 @@
 #   4. starts sshd on a free port and points "ssh localhost" at it, because the
 #      tests' SSH process manager would otherwise reach the host's sshd and
 #      start the DAQ apps outside the container
-#   5. runs daqsystemtest_integtest_bundle.sh and passes or fails on its
-#      junit XML (the bundle script's own exit code doesn't reflect failures)
+#   5. runs daqsystemtest_integtest_bundle.sh and repo-specific test scripts for
+#      repos with changes from their default branches
+#   6. passes or fails on the junit XML and recorded test-script exit codes
 #
 # Usage: integtest_remote.sh --storage-dir DIR --run-id ID [--release TAG]
 #            [--base TYPE] [--profile NAME] [--jobs N] [--repo NAME=REF]...
@@ -240,6 +241,33 @@ repo_dir_for() {
     return 1
 }
 
+repo_differs_from_default() {
+    local name="$1" dir="$2" commit="$3"
+    local remote_head default_branch default_ref diff_status first second third
+
+    remote_head="$(git -C "${dir}" ls-remote --symref origin HEAD)" \
+        || die "Could not query origin's default branch for ${name}"
+    while read -r first second third; do
+        if [[ "${first}" == "ref:" && "${third}" == "HEAD" && "${second}" == refs/heads/* ]]; then
+            default_branch="${second#refs/heads/}"
+            break
+        fi
+    done <<< "${remote_head}"
+    [[ -n "${default_branch:-}" ]] || die "Could not determine origin's default branch for ${name}"
+
+    default_ref="refs/remotes/origin/${default_branch}"
+    git -C "${dir}" fetch --quiet origin "+refs/heads/${default_branch}:${default_ref}" \
+        || die "Could not fetch origin's default branch ${default_branch} for ${name}"
+
+    if git -C "${dir}" diff --quiet "${default_ref}...${commit}" --; then
+        return 1
+    else
+        diff_status=$?
+        [[ ${diff_status} -eq 1 ]] || die "Could not compare ${name} with origin/${default_branch}"
+        return 0
+    fi
+}
+
 # Every repo goes to its requested ref, or back to its baseline commit.
 # Sets CHANGED_SOURCE / CHANGED_PYTHON to the repos now at a different commit
 # from the last successful build (.integtest-built, written by
@@ -265,6 +293,7 @@ checkout_repos() {
 
     CHANGED_SOURCE=()
     CHANGED_PYTHON=()
+    TEST_REPOS=()
     local before after
     for name in "${!wanted[@]}"; do
         dir="$(repo_dir_for "${name}")" || { warn "${name} from the baseline is missing; skipping"; continue; }
@@ -277,6 +306,10 @@ checkout_repos() {
             || die "Could not check out ${ref} in ${name} (is it pushed?)"
         after="$(git -C "${dir}" rev-parse HEAD)"
         log "${name}: ${ref} -> ${after:0:12}"
+        if repo_differs_from_default "${name}" "${dir}" "${after}"; then
+            TEST_REPOS+=("${name}")
+            log "${name} differs from its origin default branch; checking for test requirements"
+        fi
         # Work areas from before .integtest-built existed: HEAD was built
         [[ "${built[${name}]:-${before}}" == "${after}" ]] && continue
         if [[ "${dir}" == */pythoncode/* ]]; then
@@ -361,20 +394,52 @@ start_sshd() {
 }
 
 run_tests() {
-    log "Running: daqsystemtest_integtest_bundle.sh --junit-xml --tmpdir ${PYTEST_TMPDIR} ${BUNDLE_ARGS[*]}"
     # The junit XML files are written to the current directory
     cd "${RUN_DIR}" || die "Failed to enter ${RUN_DIR}"
-    daqsystemtest_integtest_bundle.sh --junit-xml --tmpdir "${PYTEST_TMPDIR}" "${BUNDLE_ARGS[@]}" \
-        2>&1 | tee "${RUN_DIR}/console.log"
+    : > "${RUN_DIR}/test-exit-codes.txt"
+    : > "${RUN_DIR}/repo-tests-requested.txt"
+    : > "${RUN_DIR}/test-warnings.txt"
+    local name repo_dir requirement result_dir tmpdir
+    for name in "${TEST_REPOS[@]}"; do
+        repo_dir="$(repo_dir_for "${name}")" || die "Could not locate changed repo ${name}"
+        requirement="${SCRIPTS_DIR}/cluster-testing/testing-requirements/${name}.sh"
+        if [[ ! -f "${requirement}" ]]; then
+            warn "${name} differs from its default branch, but has no testing requirement at ${requirement}"
+            printf '%s differs from its default branch, but has no testing requirement\n' "${name}" \
+                >> "${RUN_DIR}/test-warnings.txt"
+            continue
+        fi
+
+        result_dir="${RUN_DIR}/repo-tests/${name}"
+        tmpdir="${PYTEST_TMPDIR}/${name}"
+        mkdir -p "${result_dir}" "${tmpdir}"
+        printf '%s\n' "${name}" >> "${RUN_DIR}/repo-tests-requested.txt"
+        log "Running ${name} test requirement: ${requirement}"
+        if bash "${requirement}" "${repo_dir}" "${result_dir}" "${tmpdir}" \
+            2>&1 | tee "${result_dir}/console.log"; then
+            :
+        else
+            printf '%s=%s\n' "${name}" "$?" >> "${RUN_DIR}/test-exit-codes.txt"
+        fi
+    done
+
+    log "Running: daqsystemtest_integtest_bundle.sh --junit-xml --tmpdir ${PYTEST_TMPDIR} ${BUNDLE_ARGS[*]}"
+    if daqsystemtest_integtest_bundle.sh --junit-xml --tmpdir "${PYTEST_TMPDIR}" "${BUNDLE_ARGS[@]}" \
+        2>&1 | tee "${RUN_DIR}/console.log"; then
+        :
+    else
+        printf 'daqsystemtest=%s\n' "$?" >> "${RUN_DIR}/test-exit-codes.txt"
+    fi
 }
 
 # Pass only if at least one junit file exists and none has failures or errors
 summarise() {
     python3 - "${RUN_DIR}" << 'EOF' | tee "${RUN_DIR}/summary.txt"
-import glob, sys
+import glob, os, sys
 import xml.etree.ElementTree as ET
 
-files = sorted(glob.glob(f"{sys.argv[1]}/*_results.xml"))
+run_dir = sys.argv[1]
+files = sorted(glob.glob(f"{run_dir}/**/*_results.xml", recursive=True))
 if not files:
     print("FAIL: no junit XML was written (no tests matched, or the bundle script failed early)")
     sys.exit(1)
@@ -387,7 +452,28 @@ for path in files:
     e = sum(int(s.get("errors", 0)) for s in suites)
     k = sum(int(s.get("skipped", 0)) for s in suites)
     ok &= f == 0 and e == 0 and t > k
-    print(f"{path.rsplit('/', 1)[-1]}: {t} tests, {f} failures, {e} errors, {k} skipped")
+    print(f"{os.path.relpath(path, run_dir)}: {t} tests, {f} failures, {e} errors, {k} skipped")
+
+with open(f"{run_dir}/repo-tests-requested.txt", encoding="utf-8") as requested_file:
+    requested_repos = [line.strip() for line in requested_file if line.strip()]
+for name in requested_repos:
+    repo_files = glob.glob(f"{run_dir}/repo-tests/{name}/**/*_results.xml", recursive=True)
+    if not repo_files:
+        print(f"FAIL: {name} test requirement did not write JUnit XML")
+        ok = False
+
+with open(f"{run_dir}/test-exit-codes.txt", encoding="utf-8") as exit_codes_file:
+    exit_codes = [line.strip() for line in exit_codes_file if line.strip()]
+for entry in exit_codes:
+    print(f"FAIL: test command exited non-zero ({entry})")
+    ok = False
+
+with open(f"{run_dir}/test-warnings.txt", encoding="utf-8") as warnings_file:
+    for warning in warnings_file:
+        warning = warning.strip()
+        if warning:
+            print(f"WARNING: {warning}")
+
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)
 EOF
