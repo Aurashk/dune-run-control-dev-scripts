@@ -6,9 +6,10 @@
 # Copies this repo's scripts to the cluster and runs
 # cluster/integtest_remote.sh there, which pulls the image, keeps one dbt
 # work area per release, checks out the requested commits, rebuilds, and runs
-# daqsystemtest_integtest_bundle.sh in apptainer. The run's console log, junit
-# XML and summary are copied back to results/<run-id>/. The exit code is 0 only
-# if every test passed.
+# the DAQ bundle plus repo-specific tests in apptainer. The run's console log,
+# JUnit XML and summary are copied back to results/<run-id>/. Repo-specific tests
+# run automatically for checked-out repos changed from their origin default
+# branch. The exit code is 0 only if every test passed.
 #
 # Your cluster user, host and storage directory are read from cluster.conf next to
 # this script (git-ignored; copy cluster.conf.example). See README.md.
@@ -67,6 +68,8 @@ Options:
 Repos not named with -w or -r are tested at the release's own commits.
 Bundle options go to daqsystemtest_integtest_bundle.sh; the default is:
   ${DEFAULT_BUNDLE_ARGS[*]}
+Repo-specific testing-requirements scripts run automatically for repos whose
+checked-out commits differ from their origin default branch.
 --junit-xml and --tmpdir are always added.
 
 Settings are read from ${CONFIG_FILE}
