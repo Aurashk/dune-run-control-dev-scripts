@@ -14,6 +14,10 @@
     // run smoothly.
     "python.languageServer": "Jedi",
     "python.defaultInterpreterPath": "@WORKSPACE_DIR@/.venv/bin/python",
+    // Without this, the Python Environments extension picks the interpreter
+    // asynchronously (slow on /cvmfs), and Jedi can start first, fall back to
+    // a bare `python` that isn't on VS Code's PATH, and never restart.
+    "python.useEnvironmentsExtension": false,
     // DAQ PATH/PYTHONPATH/LD_LIBRARY_PATH, written by .devcontainer/write-vscode-env.sh
     "python.envFile": "@WORKSPACE_DIR@/vscode.env",
     "mypy-type-checker.importStrategy": "fromEnvironment",
