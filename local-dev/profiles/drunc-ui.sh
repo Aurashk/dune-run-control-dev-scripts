@@ -13,5 +13,4 @@ SOURCE_REPOS=(
 # Cloned into pythoncode/ and installed with "pip install -e" (extras in brackets)
 PYTHON_REPOS=(
     "drunc_ui[dev,docs]"
-    druncschema
 )
